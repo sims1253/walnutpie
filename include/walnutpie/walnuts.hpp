@@ -530,7 +530,8 @@ static std::optional<SpanW> build_span(Random<RNG>& rng, const F& logp_grad,
  * @param[in] min_micro_steps The minimum number of micro steps per macro step.
  * @param[in] max_error The maximum difference in Hamiltonians.
  * @param[in] theta The current state.
- * @param[out] depth The tree depth used by the transition.
+ * @param[out] depth The number of doublings included in the final
+ * trajectory, which holds `2^depth` states.
  * @param[out] theta_grad The gradient of the log density at the previous state.
  * @param[out] logp_pos_select The log density of the selected position.
  * @param[in,out] step_size_adapter The step-size adaptation handler.
@@ -574,12 +575,13 @@ inline Eigen::VectorXd transition_w(
               << " step=" << step << " max_depth=" << max_depth
               << " invm0=" << inv_mass[0] << std::endl;
   }
-  for (depth = 1; depth <= max_depth; ++depth) {
+  depth = 0;
+  while (depth < max_depth) {
     // helper to turn runtime direction into compile-time template enum
     auto expand_in_direction = [&](auto direction) -> bool {
       constexpr Direction D = direction;
       auto maybe_next_span = build_span<D>(
-          rand, logp_grad, inv_mass, step, depth - 1, max_step_halvings,
+          rand, logp_grad, inv_mass, step, depth, max_step_halvings,
           min_micro_steps, max_error, span_accum, step_size_adapter, max_gain);
       if (const char* dbg = std::getenv("WALNUTPIE_DEBUG_SPAN")) {
         static std::size_t span_calls = 0;
@@ -598,6 +600,7 @@ inline Eigen::VectorXd transition_w(
       bool combined_uturn = uturn<D>(span_accum, *maybe_next_span, inv_mass);
       span_accum = combine<Update::Metropolis, D>(rand, std::move(span_accum),
                                                   std::move(*maybe_next_span));
+      ++depth;
       return combined_uturn;
     };
 
@@ -807,18 +810,20 @@ inline Eigen::VectorXd transition_w_lr(
   double logp_joint = logp_pos + lrm.logp_momentum(rho);
   auto span_accum = SpanW::from_initial_point(
       std::move(theta), std::move(rho), std::move(grad), logp_pos, logp_joint);
-  for (depth = 1; depth <= max_depth; ++depth) {
+  depth = 0;
+  while (depth < max_depth) {
     auto expand_lr = [&](auto direction) -> bool {
       constexpr Direction D = direction;
       auto maybe_next_span = build_span_lr<D>(
-          rand, logp_grad, lrm, step, depth - 1, max_step_halvings,
-          min_micro_steps, max_error, span_accum, step_size_adapter, max_gain);
+          rand, logp_grad, lrm, step, depth, max_step_halvings, min_micro_steps,
+          max_error, span_accum, step_size_adapter, max_gain);
       if (!maybe_next_span) {
         return true;
       }
       bool combined_uturn = uturn_lr<D>(span_accum, *maybe_next_span, lrm);
       span_accum = combine<Update::Metropolis, D>(rand, std::move(span_accum),
                                                   std::move(*maybe_next_span));
+      ++depth;
       return combined_uturn;
     };
     bool go_forward = rand.uniform_binary();
