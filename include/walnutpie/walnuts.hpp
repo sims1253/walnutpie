@@ -345,7 +345,8 @@ static bool macro_step(const F& logp_grad, const Eigen::VectorXd& inv_mass,
                     << " macro_step=" << std::fabs(step) << std::endl;
         }
       }
-      adapt_handler(min_accept);
+      // Treat invalid energy changes as rejection for step-size adaptation.
+      adapt_handler(std::isfinite(min_accept) ? min_accept : 0.0);
     }
     if (std::fabs(logp - logp_next) <= max_error) {
       return reversible(logp_grad, inv_mass, step, num_steps, min_micro_steps,
@@ -703,7 +704,8 @@ static bool macro_step_lr(const F& logp_grad, const detail::LowRankMass& lrm,
     logp_next = logp_pos_next + lrm.logp_momentum(rho_next);
     if (num_steps == min_micro_steps) {
       double min_accept = std::exp(-std::fabs(logp - logp_next));
-      adapt_handler(min_accept);
+      // Treat invalid energy changes as rejection for step-size adaptation.
+      adapt_handler(std::isfinite(min_accept) ? min_accept : 0.0);
     }
     if (std::fabs(logp - logp_next) <= max_error) {
       return reversible_lr(logp_grad, lrm, step, num_steps, min_micro_steps,
