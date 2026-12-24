@@ -508,7 +508,8 @@ static void neg_inf(const Eigen::VectorXd& x, double& lp,
 }
 
 TEST(InitConfigBuilder, AdaptStepBuildShrinksForStiffTarget) {
-  Eigen::VectorXd pos = Eigen::VectorXd::Constant(3, 0.5);
+  // Near enough to the mode that no step can gain more than WARMUP_MAX_GAIN.
+  Eigen::VectorXd pos = Eigen::VectorXd::Constant(3, 0.02);
   for (double init_step : {1e-4, 1.0}) {
     std::mt19937 rng(287456);
     double step = walnutpie::InitConfigBuilder(1, 3)

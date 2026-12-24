@@ -1,9 +1,12 @@
 #include <gtest/gtest.h>
 #include <walnutpie/adam.hpp>
+#include <walnutpie/adaptive_walnuts.hpp>
+#include <walnutpie/config.hpp>
 #include <walnutpie/walnuts.hpp>
 
 #include <cmath>
 #include <limits>
+#include <random>
 #include <vector>
 
 namespace {
@@ -96,5 +99,75 @@ TEST(MacroStepAdaptation, ConservedEnergyKeepsUnitAcceptance) {
   RecordingAdapter adapter;
   EXPECT_TRUE(take_macro_step<Direction::Forward>(target, adapter));
   EXPECT_EQ(adapter.observed, std::vector<double>{1.0});
+}
+
+struct NoOpHandler {
+  void on_warmup(const Eigen::VectorXd&, double, double,
+                 const Eigen::VectorXd&) {}
+  void on_warmup_complete(double, const Eigen::VectorXd&) {}
+  void on_sample(const Eigen::VectorXd&, double) {}
+  void on_logp_exception(const Eigen::VectorXd&, const std::exception&) {}
+};
+
+// Normal regression with a log noise scale. Far from the mode the log density
+// is about -1e7, as for posteriordb's sblrc-blr at Stan's default inits.
+void regression(const Eigen::VectorXd& x, double& lp, Eigen::VectorXd& grad) {
+  const double n = 100.0, scale = 1e4, prec = std::exp(-2 * x[2]);
+  const Eigen::VectorXd r = scale * (x.head(2).array() - 1.0).matrix();
+  const double ss = n * (r.squaredNorm() + 1.0);
+  lp = -0.5 * prec * ss - n * x[2];
+  grad.resize(3);
+  grad.head(2) = -prec * n * scale * r;
+  grad[2] = prec * ss - n;
+}
+
+TEST(WarmupFall, FarStartReachesTypicalSet) {
+  const std::size_t chains = 4;
+  for (unsigned seed = 1; seed <= 4; ++seed) {
+    std::mt19937_64 rng(seed);
+    auto init = walnutpie::InitConfigBuilder(chains, 3)
+                    .step_sizes(1.0)
+                    .positions(rng, 2.0)
+                    .masses(regression, 1e-5)
+                    .adapt_step_build(rng, regression);
+    auto warmup =
+        walnutpie::WarmupConfigBuilder().min_max_iter(50, 200).build();
+    auto sampling = walnutpie::SamplingConfigBuilder().build();
+    for (std::size_t c = 0; c < chains; ++c) {
+      NoOpHandler handler;
+      walnutpie::AdaptiveWalnuts adapt(rng, handler, regression,
+                                       init.init_chain_config(c), warmup,
+                                       sampling);
+      for (int n = 0; n < 200; ++n) {
+        adapt();
+      }
+      // The log density at the mode is -50. Without the fall, some chains are
+      // still at -1e10 or below.
+      EXPECT_GT(adapt.sampler()(), -50.0 - walnutpie::detail::WARMUP_MAX_GAIN)
+          << "seed " << seed << " chain " << c;
+    }
+  }
+}
+
+TEST(WarmupFall, OnlyWarmupAcceptsLargeGains) {
+  // Unit momentum and zero gradient at the start; the proposal is 2000 higher.
+  auto target = [](const Eigen::VectorXd& theta, double& lp,
+                   Eigen::VectorXd& grad) {
+    lp = theta.isZero(0.0) ? 0.0 : 2000.0;
+    grad.setZero();
+  };
+  auto span = SpanW::from_initial_point(Eigen::VectorXd::Zero(1),
+                                        Eigen::VectorXd::Ones(1),
+                                        Eigen::VectorXd::Zero(1), 0.0, -0.5);
+  Eigen::VectorXd theta(1), rho(1), grad(1);
+  double logp_pos, logp;
+  auto step = [&](auto... max_gain) {
+    RecordingAdapter adapter;
+    return walnutpie::detail::macro_step<Direction::Forward>(
+        target, Eigen::VectorXd::Ones(1), 1.0, 3, 1, 1.0, span, theta, rho,
+        grad, logp_pos, logp, adapter, max_gain...);
+  };
+  EXPECT_FALSE(step());
+  EXPECT_TRUE(step(walnutpie::detail::WARMUP_MAX_GAIN));
 }
 }  // namespace

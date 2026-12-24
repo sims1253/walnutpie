@@ -2,12 +2,13 @@
 
 #include <algorithm>
 #include <cmath>
-#include <limits>
-#include <vector>
 #include <cstddef>
 #include <functional>
+#include <limits>
+#include <optional>
 #include <random>
 #include <utility>
+#include <vector>
 
 #include <Eigen/Dense>
 
@@ -583,8 +584,10 @@ class AdaptiveWalnuts {
         iteration_(0),
         opt_(make_configured_adapter<Opt>(init_chain_cfg, warmup_cfg)),
         mass_estimator_(warmup_cfg, init_chain_cfg),
-        min_micro_estimator_(warmup_cfg.max_macro_steps_target(),
-                             sampling_cfg.min_micro_steps()) {}
+        min_micro_estimator_(std::in_place, warmup_cfg.max_macro_steps_target(),
+                             sampling_cfg.min_micro_steps()) {
+    logp_grad_(theta_, cached_logp_, cached_grad_);
+  }
 
   /**
    * @brief Generate the next state for adaptation and the handler.
@@ -647,20 +650,22 @@ class AdaptiveWalnuts {
       double logp_select;
       std::size_t depth;
       theta_ = detail::transition_w_lr(
-          rand_, logp_grad_.logp_grad_, lrm, opt_.step_size(),
+          rand_, logp_grad_.logp_grad_, lrm, opt_->step_size(),
           sampling_cfg_.get().max_trajectory_doublings(),
           sampling_cfg_.get().max_step_halvings(),
-          min_micro_estimator_.min_micro_steps(),
+          min_micro_estimator_->min_micro_steps(),
           drifting ? std::numeric_limits<double>::infinity()
                    : effective_max_error(),
-          std::move(theta_), depth, grad_select, logp_select, opt_,
-          cached_grad_, cached_logp_);
+          std::move(theta_), depth, grad_select, logp_select, *opt_,
+          cached_grad_, cached_logp_, detail::WARMUP_MAX_GAIN);
       // W-23: cache the endpoint (grad, logp) for the next transition's
       // start-position reuse (duplicate eval elimination, see W-20).
+      const bool fell = detail::energy_gain_exceeds(logp_select - cached_logp_,
+                                                    detail::WARMUP_MAX_GAIN);
       cached_grad_ = grad_select;
       cached_logp_ = logp_select;
       if (!drifting) {
-        mass_estimator_.observe(theta_, grad_select, iteration_);
+        mass_estimator_.observe(theta_, grad_select, iteration_ - adapt_start_);
       }
       // Full-rank mode integrates with the low-rank OPERATOR whose diagonal
       // is the UNFOLDED inv_mass_estimate() (see lrm.D above), not the folded
@@ -669,9 +674,12 @@ class AdaptiveWalnuts {
       // (mass convention) or sampling silently runs a different operator than
       // warmup tuned under — the third instance of the freeze-mismatch family.
       last_mass_ = lrm.D.cwiseInverse();
-      min_micro_estimator_.observe(1 << depth);
+      min_micro_estimator_->observe(1 << depth);
       handler_.get().on_warmup(theta_, logp_select, step_size(), lrm.D);
       ++iteration_;
+      if (fell) {
+        restart_adaptation();
+      }
       return;
     }
     Eigen::VectorXd grad_select;
@@ -691,29 +699,30 @@ class AdaptiveWalnuts {
     detail::NoOpStepSizeAdapter drift_noop;
     if (drifting) {
       theta_ = transition_w(rand_, logp_grad_, inv_mass, chol_mass,
-                            opt_.step_size(),
+                            opt_->step_size(),
                             sampling_cfg_.get().max_trajectory_doublings(),
                             sampling_cfg_.get().max_step_halvings(),
-                            min_micro_estimator_.min_micro_steps(), max_err,
-                            std::move(theta_), depth, grad_select,
-                            logp_select, drift_noop, cached_grad_,
-                            cached_logp_);
+                            min_micro_estimator_->min_micro_steps(), max_err,
+                            std::move(theta_), depth, grad_select, logp_select,
+                            drift_noop, cached_grad_, cached_logp_);
     } else {
-      theta_ = transition_w(rand_, logp_grad_, inv_mass, chol_mass,
-                            opt_.step_size(),
-                            sampling_cfg_.get().max_trajectory_doublings(),
-                            sampling_cfg_.get().max_step_halvings(),
-                            min_micro_estimator_.min_micro_steps(), max_err,
-                            std::move(theta_), depth, grad_select,
-                            logp_select, opt_, cached_grad_, cached_logp_);
+      theta_ = transition_w(
+          rand_, logp_grad_, inv_mass, chol_mass, opt_->step_size(),
+          sampling_cfg_.get().max_trajectory_doublings(),
+          sampling_cfg_.get().max_step_halvings(),
+          min_micro_estimator_->min_micro_steps(), max_err, std::move(theta_),
+          depth, grad_select, logp_select, *opt_, cached_grad_, cached_logp_,
+          detail::WARMUP_MAX_GAIN);
     }
+    const bool fell = detail::energy_gain_exceeds(logp_select - cached_logp_,
+                                                  detail::WARMUP_MAX_GAIN);
     cached_grad_ = grad_select;
     cached_logp_ = logp_select;
     if (!drifting) {
       // Suspend metric estimation during drift: the draws observed while the
       // chain is pinned/throttled poison the variance estimates (the
       // self-locking failure mode documented in the init-robustness notes).
-      mass_estimator_.observe(theta_, grad_select, iteration_);
+      mass_estimator_.observe(theta_, grad_select, iteration_ - adapt_start_);
       // Memoryless windows ("chopping", Fisher-HMC discipline,
       // arXiv:2603.18845): at each window boundary, discard the accumulated
       // history entirely rather than exponentially discounting it forward.
@@ -726,9 +735,12 @@ class AdaptiveWalnuts {
       }
     }
     last_mass_ = inv_mass.cwiseInverse();
-    min_micro_estimator_.observe(1 << depth);
+    min_micro_estimator_->observe(1 << depth);
     handler_.get().on_warmup(theta_, logp_select, step_size(), inv_mass);
     ++iteration_;
+    if (fell) {
+      restart_adaptation();
+    }
   }
 
   /**
@@ -747,7 +759,7 @@ class AdaptiveWalnuts {
         rand_.rng(), handler_, logp_grad_.logp_grad_, theta_, inv_mass(),
         step_size(), sampling_cfg_.get().max_trajectory_doublings(),
         sampling_cfg_.get().max_step_halvings(),
-        min_micro_estimator_.min_micro_steps(),
+        min_micro_estimator_->min_micro_steps(),
         sampling_cfg_.get().max_hamiltonian_error());
     if (warmup_cfg_.get().metric_rank() > 0 &&
         warmup_cfg_.get().metric_full()) {
@@ -786,7 +798,7 @@ class AdaptiveWalnuts {
    *
    * @return The step size.
    */
-  double step_size() const { return opt_.step_size(); }
+  double step_size() const { return opt_->step_size(); }
 
   /**
    * @brief Return the minimum number of micro steps per macro step.
@@ -794,7 +806,7 @@ class AdaptiveWalnuts {
    * @return The minimum number of micro steps per macro step.
    */
   std::size_t min_micro_steps() const {
-    return min_micro_estimator_.min_micro_steps();
+    return min_micro_estimator_->min_micro_steps();
   }
 
   /**
@@ -832,6 +844,28 @@ class AdaptiveWalnuts {
   std::size_t iter() const noexcept { return iteration_; }
 
  private:
+  /**
+   * @brief Restart adaptation from the current state, as if the chain had
+   * been initialized there.
+   *
+   * Called when a warmup transition gains so much log density that the draws,
+   * scores, and step size seen so far describe a different region.
+   */
+  void restart_adaptation() {
+    const double smoothing = warmup_cfg_.get().mass_additive_smoothing();
+    const Eigen::VectorXd mass =
+        ((1 - smoothing) * cached_grad_.array().abs() + smoothing).matrix();
+    const double step = detail::adapt_step(rand_.rng(), logp_grad_, theta_,
+                                           mass, step_size(), dim());
+    const InitChainConfig init(step, theta_, mass);
+    opt_.emplace(make_configured_adapter<Opt>(init, warmup_cfg_.get()));
+    mass_estimator_ = detail::MassEstimator(warmup_cfg_.get(), init);
+    min_micro_estimator_.emplace(warmup_cfg_.get().max_macro_steps_target(),
+                                 sampling_cfg_.get().min_micro_steps());
+    last_mass_ = mass;
+    adapt_start_ = iteration_;
+  }
+
   /** The warmup configuration. */
   std::reference_wrapper<const WarmupConfig> warmup_cfg_;
 
@@ -871,15 +905,18 @@ class AdaptiveWalnuts {
   /** The current iteration. */
   std::size_t iteration_;
 
+  /** The iteration at which adaptation last (re)started. */
+  std::size_t adapt_start_ = 0;
+
   /** The optimizer for step size adaptation.
    */
-  Opt opt_;
+  std::optional<Opt> opt_;
 
   /** The estimator for the mass matrix. */
   detail::MassEstimator mass_estimator_;
 
   /** The estimator for the minimum number of micro steps per macro step. */
-  detail::MinMicroStepsAdaptHandler min_micro_estimator_;
+  std::optional<detail::MinMicroStepsAdaptHandler> min_micro_estimator_;
 };
 
 }  // namespace walnutpie
