@@ -1332,7 +1332,7 @@ class SamplingConfig {
   std::size_t max_iter_ = 1000;
   std::size_t max_trajectory_doublings_ = 5;
   std::size_t max_step_halvings_ = 5;
-  double max_hamiltonian_error_ = 0.5;
+  double max_hamiltonian_error_ = 2.0;
   std::size_t min_micro_steps_ = 1;
   double rhat_converge_tol_ = 1.01;
 };
@@ -1393,6 +1393,12 @@ class SamplingConfigBuilder {
 
   /**
    * @brief Set the maximum error in the Hamiltonian for Walnutpie.
+   *
+   * A macro step above this error is halved, which costs about four times the
+   * gradients. Some halved steps also fail the reversibility check, which ends
+   * the trajectory. Keep the tolerance well above the errors that are common
+   * at the step-size acceptance target: a mean of `exp(-error) = 0.8` gives
+   * errors around 0.2 with a tail beyond 0.5.
    *
    * @param[in] v The maximum error in the Hamiltonian for Walnutpie.
    * @return A reference to this builder for chaining.

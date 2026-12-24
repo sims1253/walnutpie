@@ -216,7 +216,8 @@ inline void walnuts_with_reinit(
     // the same safeguards as the initial round, or the restarted warmup
     // collapses the step size before the policy can help again.
     InitConfigBuilder builder{
-        M, cfg.init().init_chain_config(0).position().size()};
+        M, static_cast<std::size_t>(
+               cfg.init().init_chain_config(0).position().size())};
     builder.step_sizes(new_steps);
     builder.positions(new_positions);
     builder.masses(new_masses);

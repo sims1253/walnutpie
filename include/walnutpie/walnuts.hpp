@@ -1,8 +1,6 @@
 #pragma once
 
 #include <cmath>
-#include <cstdlib>
-#include <iostream>
 #include <functional>
 #include <limits>
 #include <optional>
@@ -304,16 +302,19 @@ static bool reversible(const F& logp_grad, const Eigen::VectorXd& inv_mass,
  * @param[out] logp_next The log density of the position and momentum after the
  * macro step.
  * @param[in,out] adapt_handler The step-size adaptation handler.
+ * @param[in] max_gain Warmup only: the largest integration gain in joint log
+ * density that still counts as an error. A larger finite gain is accepted
+ * without the error and reversibility checks. Leave it infinite for sampling.
  * @return `true` if the Hamiltonian is conserved reversibly.
  */
 template <Direction D, LogpGrad F, StepSizeAdapter A>
-static bool macro_step(const F& logp_grad, const Eigen::VectorXd& inv_mass,
-                       double step, std::size_t max_step_halvings,
-                       std::size_t min_micro_steps, double max_error,
-                       const SpanW& span, Eigen::VectorXd& theta_next,
-                       Eigen::VectorXd& rho_next, Eigen::VectorXd& grad_next,
-                       double& logp_pos_next, double& logp_next,
-                       A& adapt_handler) {
+static bool macro_step(
+    const F& logp_grad, const Eigen::VectorXd& inv_mass, double step,
+    std::size_t max_step_halvings, std::size_t min_micro_steps,
+    double max_error, const SpanW& span, Eigen::VectorXd& theta_next,
+    Eigen::VectorXd& rho_next, Eigen::VectorXd& grad_next,
+    double& logp_pos_next, double& logp_next, A& adapt_handler,
+    double max_gain = std::numeric_limits<double>::infinity()) {
   constexpr bool is_forward = (D == Direction::Forward);
   const Eigen::VectorXd& theta = is_forward ? span.theta_fw_ : span.theta_bk_;
   const Eigen::VectorXd& rho = is_forward ? span.rho_fw_ : span.rho_bk_;
@@ -334,18 +335,14 @@ static bool macro_step(const F& logp_grad, const Eigen::VectorXd& inv_mass,
       rho_next += half_step * grad_next;
     }
     logp_next = logp_pos_next + logp_momentum(rho_next, inv_mass);
+    const bool fell = energy_gain_exceeds(logp_next - logp, max_gain);
     if (num_steps == min_micro_steps) {
-      double min_accept = std::exp(-std::fabs(logp - logp_next));
-      if (const char* dbg = std::getenv("WALNUTPIE_DEBUG_ALPHA")) {
-        static std::size_t alpha_n = 0;
-        ++alpha_n;
-        if (alpha_n <= static_cast<std::size_t>(atoi(dbg))) {
-          std::cout << "[alpha " << alpha_n << "] " << min_accept
-                    << " dlogp=" << (logp - logp_next)
-                    << " macro_step=" << std::fabs(step) << std::endl;
-        }
-      }
-      adapt_handler(min_accept);
+      double min_accept = fell ? 1.0 : std::exp(-std::fabs(logp - logp_next));
+      // Treat invalid energy changes as rejection for step-size adaptation.
+      adapt_handler(std::isfinite(min_accept) ? min_accept : 0.0);
+    }
+    if (fell) {
+      return true;
     }
     if (std::fabs(logp - logp_next) <= max_error) {
       return reversible(logp_grad, inv_mass, step, num_steps, min_micro_steps,
@@ -425,16 +422,15 @@ inline SpanW combine(Random<RNG>& rng, SpanW&& span_old, SpanW&& span_new) {
  * @param[in] min_micro_steps The minimum number of micro steps per macro step.
  * @param[in] max_error The maximum error allowed in the Hamiltonian.
  * @param[in,out] adapt_handler The step-size adaptation handler.
+ * @param[in] max_gain The largest gain that is an error; see `macro_step`.
  * @return The span resulting from extending the specified span or
  * `std::nullopt` if that could not be done reversibly within threshold.
  */
 template <Direction D, LogpGrad F, StepSizeAdapter A>
-static std::optional<SpanW> build_leaf(const F& logp_grad, const SpanW& span,
-                                       const Eigen::VectorXd& inv_mass,
-                                       double step,
-                                       std::size_t max_step_halvings,
-                                       std::size_t min_micro_steps,
-                                       double max_error, A& adapt_handler) {
+static std::optional<SpanW> build_leaf(
+    const F& logp_grad, const SpanW& span, const Eigen::VectorXd& inv_mass,
+    double step, std::size_t max_step_halvings, std::size_t min_micro_steps,
+    double max_error, A& adapt_handler, double max_gain) {
   Eigen::VectorXd theta_next;
   Eigen::VectorXd rho_next;
   Eigen::VectorXd grad_theta_next;
@@ -443,8 +439,8 @@ static std::optional<SpanW> build_leaf(const F& logp_grad, const SpanW& span,
   double logp_next = -std::numeric_limits<double>::infinity();
   if (!macro_step<D>(logp_grad, inv_mass, step, max_step_halvings,
                      min_micro_steps, max_error, span, theta_next, rho_next,
-                     grad_theta_next, logp_pos_next, logp_next,
-                     adapt_handler)) {
+                     grad_theta_next, logp_pos_next, logp_next, adapt_handler,
+                     max_gain)) {
     return std::nullopt;
   }
   return SpanW::from_initial_point(std::move(theta_next), std::move(rho_next),
@@ -470,6 +466,7 @@ static std::optional<SpanW> build_leaf(const F& logp_grad, const SpanW& span,
  * @param[in] max_error The maximum error allowed at macro steps.
  * @param[in] last_span The span to extend.
  * @param[in,out] adapt_handler The step-size adaptation handler.
+ * @param[in] max_gain The largest gain that is an error; see `macro_step`.
  * @return The new span or `std::nullopt` if it could not be constructed.
  */
 template <Direction D, LogpGrad F, std::uniform_random_bit_generator RNG,
@@ -480,21 +477,21 @@ static std::optional<SpanW> build_span(Random<RNG>& rng, const F& logp_grad,
                                        std::size_t max_step_halvings,
                                        std::size_t min_micro_steps,
                                        double max_error, const SpanW& last_span,
-                                       A& adapt_handler) {
+                                       A& adapt_handler, double max_gain) {
   if (depth == 0) {
     return build_leaf<D>(logp_grad, last_span, inv_mass, step,
                          max_step_halvings, min_micro_steps, max_error,
-                         adapt_handler);
+                         adapt_handler, max_gain);
   }
-  auto maybe_subspan1 = build_span<D>(rng, logp_grad, inv_mass, step, depth - 1,
-                                      max_step_halvings, min_micro_steps,
-                                      max_error, last_span, adapt_handler);
+  auto maybe_subspan1 = build_span<D>(
+      rng, logp_grad, inv_mass, step, depth - 1, max_step_halvings,
+      min_micro_steps, max_error, last_span, adapt_handler, max_gain);
   if (!maybe_subspan1) {
     return std::nullopt;
   }
   auto maybe_subspan2 = build_span<D>(
       rng, logp_grad, inv_mass, step, depth - 1, max_step_halvings,
-      min_micro_steps, max_error, *maybe_subspan1, adapt_handler);
+      min_micro_steps, max_error, *maybe_subspan1, adapt_handler, max_gain);
   if (!maybe_subspan2) {
     return std::nullopt;
   }
@@ -522,7 +519,8 @@ static std::optional<SpanW> build_span(Random<RNG>& rng, const F& logp_grad,
  * @param[in] min_micro_steps The minimum number of micro steps per macro step.
  * @param[in] max_error The maximum difference in Hamiltonians.
  * @param[in] theta The current state.
- * @param[out] depth The tree depth used by the transition.
+ * @param[out] depth The number of doublings included in the final
+ * trajectory, which holds `2^depth` states.
  * @param[out] theta_grad The gradient of the log density at the previous state.
  * @param[out] logp_pos_select The log density of the selected position.
  * @param[in,out] step_size_adapter The step-size adaptation handler.
@@ -531,6 +529,7 @@ static std::optional<SpanW> build_span(Random<RNG>& rng, const F& logp_grad,
  * transition (endpoint reuse); the start-position re-evaluation is skipped.
  * @param[in] logp_cached The log density at `theta` corresponding to
  * `grad_cached` (only used when the cache is valid).
+ * @param[in] max_gain The largest gain that is an error; see `macro_step`.
  * @return The next position in the Markov chain.
  */
 template <LogpGrad F, class Rand, StepSizeAdapter A>
@@ -539,9 +538,10 @@ inline Eigen::VectorXd transition_w(
     const Eigen::VectorXd& chol_mass, double step, std::size_t max_depth,
     std::size_t max_step_halvings, std::size_t min_micro_steps,
     double max_error, Eigen::VectorXd&& theta, std::size_t& depth,
-    Eigen::VectorXd& theta_grad, double& logp_pos_select,
-    A& step_size_adapter, const Eigen::VectorXd& grad_cached = Eigen::VectorXd(),
-    double logp_cached = -std::numeric_limits<double>::infinity()) {
+    Eigen::VectorXd& theta_grad, double& logp_pos_select, A& step_size_adapter,
+    const Eigen::VectorXd& grad_cached = Eigen::VectorXd(),
+    double logp_cached = -std::numeric_limits<double>::infinity(),
+    double max_gain = std::numeric_limits<double>::infinity()) {
   auto z = rand.standard_normal(chol_mass.size());
   Eigen::VectorXd rho = (chol_mass.array() * z.array()).matrix();
   Eigen::VectorXd grad;
@@ -559,35 +559,21 @@ inline Eigen::VectorXd transition_w(
   double logp_joint = logp_pos + logp_momentum(rho, inv_mass);
   auto span_accum = SpanW::from_initial_point(
       std::move(theta), std::move(rho), std::move(grad), logp_pos, logp_joint);
-  if (const char* dbg = std::getenv("WALNUTPIE_DEBUG_SPAN")) {
-    std::cout << "[tw enter] theta0=" << span_accum.theta_select_[0]
-              << " step=" << step << " max_depth=" << max_depth
-              << " invm0=" << inv_mass[0] << std::endl;
-  }
-  for (depth = 1; depth <= max_depth; ++depth) {
+  depth = 0;
+  while (depth < max_depth) {
     // helper to turn runtime direction into compile-time template enum
     auto expand_in_direction = [&](auto direction) -> bool {
       constexpr Direction D = direction;
       auto maybe_next_span = build_span<D>(
-          rand, logp_grad, inv_mass, step, depth - 1, max_step_halvings,
-          min_micro_steps, max_error, span_accum, step_size_adapter);
-      if (const char* dbg = std::getenv("WALNUTPIE_DEBUG_SPAN")) {
-        static std::size_t span_calls = 0;
-        ++span_calls;
-        if (span_calls % atoi(dbg) == 0) {
-          std::cout << "[span call " << span_calls << "] depth=" << depth
-                    << " valid=" << maybe_next_span.has_value()
-                    << " theta0=" << span_accum.theta_select_[0]
-                    << " step=" << step
-                    << " invm0=" << inv_mass[0] << std::endl;
-        }
-      }
+          rand, logp_grad, inv_mass, step, depth, max_step_halvings,
+          min_micro_steps, max_error, span_accum, step_size_adapter, max_gain);
       if (!maybe_next_span) {
         return true;
       }
       bool combined_uturn = uturn<D>(span_accum, *maybe_next_span, inv_mass);
       span_accum = combine<Update::Metropolis, D>(rand, std::move(span_accum),
                                                   std::move(*maybe_next_span));
+      ++depth;
       return combined_uturn;
     };
 
@@ -674,13 +660,13 @@ static bool uturn_lr(const SpanW& span1, const SpanW& span2,
 }
 
 template <Direction D, LogpGrad F, StepSizeAdapter A>
-static bool macro_step_lr(const F& logp_grad, const detail::LowRankMass& lrm,
-                          double step, std::size_t max_step_halvings,
-                          std::size_t min_micro_steps, double max_error,
-                          const SpanW& span, Eigen::VectorXd& theta_next,
-                          Eigen::VectorXd& rho_next, Eigen::VectorXd& grad_next,
-                          double& logp_pos_next, double& logp_next,
-                          A& adapt_handler) {
+static bool macro_step_lr(
+    const F& logp_grad, const detail::LowRankMass& lrm, double step,
+    std::size_t max_step_halvings, std::size_t min_micro_steps,
+    double max_error, const SpanW& span, Eigen::VectorXd& theta_next,
+    Eigen::VectorXd& rho_next, Eigen::VectorXd& grad_next,
+    double& logp_pos_next, double& logp_next, A& adapt_handler,
+    double max_gain = std::numeric_limits<double>::infinity()) {
   constexpr bool is_forward = (D == Direction::Forward);
   const Eigen::VectorXd& theta = is_forward ? span.theta_fw_ : span.theta_bk_;
   const Eigen::VectorXd& rho = is_forward ? span.rho_fw_ : span.rho_bk_;
@@ -701,9 +687,14 @@ static bool macro_step_lr(const F& logp_grad, const detail::LowRankMass& lrm,
       rho_next += half_step * grad_next;
     }
     logp_next = logp_pos_next + lrm.logp_momentum(rho_next);
+    const bool fell = energy_gain_exceeds(logp_next - logp, max_gain);
     if (num_steps == min_micro_steps) {
-      double min_accept = std::exp(-std::fabs(logp - logp_next));
-      adapt_handler(min_accept);
+      double min_accept = fell ? 1.0 : std::exp(-std::fabs(logp - logp_next));
+      // Treat invalid energy changes as rejection for step-size adaptation.
+      adapt_handler(std::isfinite(min_accept) ? min_accept : 0.0);
+    }
+    if (fell) {
+      return true;
     }
     if (std::fabs(logp - logp_next) <= max_error) {
       return reversible_lr(logp_grad, lrm, step, num_steps, min_micro_steps,
@@ -715,11 +706,10 @@ static bool macro_step_lr(const F& logp_grad, const detail::LowRankMass& lrm,
 }
 
 template <Direction D, LogpGrad F, StepSizeAdapter A>
-static std::optional<SpanW> build_leaf_lr(const F& logp_grad, const SpanW& span,
-                                          const detail::LowRankMass& lrm,
-                                          double step, std::size_t max_step_halvings,
-                                          std::size_t min_micro_steps,
-                                          double max_error, A& adapt_handler) {
+static std::optional<SpanW> build_leaf_lr(
+    const F& logp_grad, const SpanW& span, const detail::LowRankMass& lrm,
+    double step, std::size_t max_step_halvings, std::size_t min_micro_steps,
+    double max_error, A& adapt_handler, double max_gain) {
   Eigen::VectorXd theta_next;
   Eigen::VectorXd rho_next;
   Eigen::VectorXd grad_theta_next;
@@ -728,7 +718,7 @@ static std::optional<SpanW> build_leaf_lr(const F& logp_grad, const SpanW& span,
   if (!macro_step_lr<D>(logp_grad, lrm, step, max_step_halvings,
                         min_micro_steps, max_error, span, theta_next, rho_next,
                         grad_theta_next, logp_pos_next, logp_next,
-                        adapt_handler)) {
+                        adapt_handler, max_gain)) {
     return std::nullopt;
   }
   return SpanW::from_initial_point(std::move(theta_next), std::move(rho_next),
@@ -742,20 +732,21 @@ static std::optional<SpanW> build_span_lr(
     Random<RNG>& rng, const F& logp_grad, const detail::LowRankMass& lrm,
     double step, std::size_t depth, std::size_t max_step_halvings,
     std::size_t min_micro_steps, double max_error, const SpanW& last_span,
-    A& adapt_handler) {
+    A& adapt_handler, double max_gain) {
   if (depth == 0) {
     return build_leaf_lr<D>(logp_grad, last_span, lrm, step, max_step_halvings,
-                            min_micro_steps, max_error, adapt_handler);
+                            min_micro_steps, max_error, adapt_handler,
+                            max_gain);
   }
-  auto maybe_subspan1 = build_span_lr<D>(rng, logp_grad, lrm, step, depth - 1,
-                                         max_step_halvings, min_micro_steps,
-                                         max_error, last_span, adapt_handler);
+  auto maybe_subspan1 = build_span_lr<D>(
+      rng, logp_grad, lrm, step, depth - 1, max_step_halvings, min_micro_steps,
+      max_error, last_span, adapt_handler, max_gain);
   if (!maybe_subspan1) {
     return std::nullopt;
   }
   auto maybe_subspan2 = build_span_lr<D>(
       rng, logp_grad, lrm, step, depth - 1, max_step_halvings, min_micro_steps,
-      max_error, *maybe_subspan1, adapt_handler);
+      max_error, *maybe_subspan1, adapt_handler, max_gain);
   if (!maybe_subspan2) {
     return std::nullopt;
   }
@@ -768,12 +759,14 @@ static std::optional<SpanW> build_span_lr(
 
 template <LogpGrad F, std::uniform_random_bit_generator RNG, StepSizeAdapter A>
 inline Eigen::VectorXd transition_w_lr(
-    detail::Random<RNG>& rand, const F& logp_grad, const detail::LowRankMass& lrm, double step,
-    std::size_t max_depth, std::size_t max_step_halvings,
-    std::size_t min_micro_steps, double max_error, Eigen::VectorXd&& theta,
-    std::size_t& depth, Eigen::VectorXd& theta_grad, double& logp_pos_select,
-    A& step_size_adapter, const Eigen::VectorXd& grad_cached = Eigen::VectorXd(),
-    double logp_cached = -std::numeric_limits<double>::infinity()) {
+    detail::Random<RNG>& rand, const F& logp_grad,
+    const detail::LowRankMass& lrm, double step, std::size_t max_depth,
+    std::size_t max_step_halvings, std::size_t min_micro_steps,
+    double max_error, Eigen::VectorXd&& theta, std::size_t& depth,
+    Eigen::VectorXd& theta_grad, double& logp_pos_select, A& step_size_adapter,
+    const Eigen::VectorXd& grad_cached = Eigen::VectorXd(),
+    double logp_cached = -std::numeric_limits<double>::infinity(),
+    double max_gain = std::numeric_limits<double>::infinity()) {
   // Momentum refresh via the exact low-rank Cholesky identity, using the
   // shared normal stream (z) for reproducibility with the diagonal path.
   Eigen::VectorXd z = rand.standard_normal(lrm.D.size()).matrix();
@@ -790,18 +783,20 @@ inline Eigen::VectorXd transition_w_lr(
   double logp_joint = logp_pos + lrm.logp_momentum(rho);
   auto span_accum = SpanW::from_initial_point(
       std::move(theta), std::move(rho), std::move(grad), logp_pos, logp_joint);
-  for (depth = 1; depth <= max_depth; ++depth) {
+  depth = 0;
+  while (depth < max_depth) {
     auto expand_lr = [&](auto direction) -> bool {
       constexpr Direction D = direction;
       auto maybe_next_span = build_span_lr<D>(
-          rand, logp_grad, lrm, step, depth - 1, max_step_halvings,
-          min_micro_steps, max_error, span_accum, step_size_adapter);
+          rand, logp_grad, lrm, step, depth, max_step_halvings, min_micro_steps,
+          max_error, span_accum, step_size_adapter, max_gain);
       if (!maybe_next_span) {
         return true;
       }
       bool combined_uturn = uturn_lr<D>(span_accum, *maybe_next_span, lrm);
       span_accum = combine<Update::Metropolis, D>(rand, std::move(span_accum),
                                                   std::move(*maybe_next_span));
+      ++depth;
       return combined_uturn;
     };
     bool go_forward = rand.uniform_binary();
