@@ -2,6 +2,7 @@
 #include <walnutpie/adam.hpp>
 #include <walnutpie/adaptive_walnuts.hpp>
 #include <walnutpie/config.hpp>
+#include <walnutpie/low_rank_mass.hpp>
 #include <walnutpie/online_moments.hpp>
 #include <walnutpie/walnuts.hpp>
 
@@ -213,5 +214,20 @@ TEST(OnlineMoments, UndiscountedVarianceMatchesTheBatchFormula) {
   }
   EXPECT_NEAR(moments.mean()[0], 2.0, 1e-12);
   EXPECT_NEAR(moments.variance()[0], 14.0 / 3.0, 1e-12);
+}
+
+TEST(LowRankMass, MomentumCovarianceIsTheInverseOfTheInverseMass) {
+  // The low-rank direction is not a coordinate axis, so U and D do not commute.
+  walnutpie::detail::LowRankMass mass;
+  mass.D = Eigen::Vector2d(4.0, 1.0);
+  mass.U = Eigen::Vector2d(1.0, 1.0).normalized();
+  mass.c = Eigen::VectorXd::Ones(1);
+  Eigen::Matrix2d factor, inv_mass;
+  for (int i = 0; i < 2; ++i) {
+    factor.col(i) = mass.sample_momentum_from(Eigen::Vector2d::Unit(i));
+    inv_mass.col(i) = mass.apply_inv(Eigen::Vector2d::Unit(i));
+  }
+  Eigen::Matrix2d product = factor * factor.transpose() * inv_mass;
+  EXPECT_TRUE(product.isIdentity(1e-12)) << product;
 }
 }  // namespace

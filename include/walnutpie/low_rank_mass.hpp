@@ -16,7 +16,7 @@ namespace walnutpie::detail {
  *  - quadratic form:           rho^T M^{-1} rho = sum D_i rho_i^2
  *                                + ||sqrt(C) U^T sqrtD rho||^2
  *  - exact momentum sampling (low-rank Cholesky identity, verified 1e-16):
- *      rho = D^{-1/2} z + U ((I+C)^{-1/2} - I) U^T D^{-1/2} z
+ *      rho = D^{-1/2} (z + U ((I+C)^{-1/2} - I) U^T z)
  *    from A = Lc Lc^T, Lc = sqrtD (I + U((I+C)^{1/2} - I)U^T).
  *  - log-det: log|M^{-1}| = sum_i log D_i + sum_k log(1 + c_k).
  *
@@ -66,8 +66,8 @@ struct LowRankMass {
     Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> es(IC);
     Eigen::MatrixXd W =
         es.operatorInverseSqrt() - Eigen::MatrixXd::Identity(U.cols(), U.cols());
-    Eigen::VectorXd inner = U.transpose() * invsq.cwiseProduct(z);
-    return out + U * (W * inner);
+    Eigen::VectorXd inner = U.transpose() * z;
+    return out + invsq.cwiseProduct(U * (W * inner));
   }
 
   double log_det() const {
