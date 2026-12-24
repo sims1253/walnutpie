@@ -70,7 +70,7 @@ def walnuts_pyfunc(
     max_trajectory_doublings: int = 5,
     max_step_halvings: int = 5,
     min_micro_steps: int = 1,
-    max_hamiltonian_error: float = 0.5,
+    max_hamiltonian_error: float = 2.0,
     step_size_converge_tol: float = 0.1,
     mass_converge_tol: float = 1.0,
     rhat_converge_tol: float = 1.01,
@@ -135,7 +135,7 @@ def walnuts_pyfunc(
     min_micro_steps : int, optional
         The minimum number of micro steps per macro step, positive, by default ``1``.
     max_hamiltonian_error : float, optional
-        The maximum error allowed in the Hamiltonian, positive, by default ``0.5``.
+        The maximum error allowed in the Hamiltonian, positive, by default ``2.0``.
     step_size_converge_tol : float, optional
         The relative converge tolerance for difference in step sizes from the geometric mean across chains,
         positive, by default ``0.1``.

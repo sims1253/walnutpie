@@ -230,4 +230,50 @@ TEST(LowRankMass, MomentumCovarianceIsTheInverseOfTheInverseMass) {
   Eigen::Matrix2d product = factor * factor.transpose() * inv_mass;
   EXPECT_TRUE(product.isIdentity(1e-12)) << product;
 }
+
+// Mean number of states per trajectory on a correlated Gaussian, with the step
+// size adapted to the default acceptance target.
+double mean_trajectory_size(double max_error) {
+  const Eigen::Index dim = 50;
+  const double rho = 0.9, scale = 1.0 / (1.0 - rho * rho);
+  auto ar1 = [&](const Eigen::VectorXd& x, double& lp, Eigen::VectorXd& grad) {
+    grad = -scale * (1.0 + rho * rho) * x;
+    grad[0] = -scale * x[0];
+    grad[dim - 1] = -scale * x[dim - 1];
+    grad.head(dim - 1) += scale * rho * x.tail(dim - 1);
+    grad.tail(dim - 1) += scale * rho * x.head(dim - 1);
+    lp = 0.5 * x.dot(grad);
+  };
+  auto warmup = walnutpie::WarmupConfigBuilder().build();
+  auto sampling = walnutpie::SamplingConfigBuilder().build();
+  std::mt19937 rng(3);
+  walnutpie::detail::Random<std::mt19937> rand(rng);
+  Adam adam(0.3, warmup.step_accept_rate_target(), warmup.step_learning_rate(),
+            warmup.step_gradient_decay(), warmup.step_sq_gradient_decay(),
+            warmup.step_stabilization(), warmup.step_learn_rate_decay());
+  const Eigen::VectorXd ones = Eigen::VectorXd::Ones(dim);
+  Eigen::VectorXd theta = Eigen::VectorXd::Zero(dim), grad(dim);
+  double logp, total = 0;
+  const int burn = 500, draws = 1000;
+  for (int n = 0; n < burn + draws; ++n) {
+    std::size_t depth;
+    theta = walnutpie::detail::transition_w(
+        rand, ar1, ones, ones, adam.step_size(),
+        sampling.max_trajectory_doublings(), sampling.max_step_halvings(),
+        sampling.min_micro_steps(), max_error, std::move(theta), depth, grad,
+        logp, adam);
+    if (n >= burn) {
+      total += static_cast<double>(std::size_t{1} << depth);
+    }
+  }
+  return total / draws;
+}
+
+TEST(DefaultTolerance, DoesNotCutTrajectoriesAtTheDefaultStepSize) {
+  // A halved macro step can fail the reversibility check, which ends the
+  // trajectory, so halving must be rare at the adapted step size.
+  const double tolerance =
+      walnutpie::SamplingConfigBuilder().build().max_hamiltonian_error();
+  EXPECT_GT(mean_trajectory_size(tolerance), 0.95 * mean_trajectory_size(1e3));
+}
 }  // namespace

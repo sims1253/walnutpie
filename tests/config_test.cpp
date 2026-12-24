@@ -885,7 +885,7 @@ TEST(SamplingConfig, DefaultValuesAreCorrect) {
   EXPECT_EQ(cfg.max_iter(), std::size_t{1000});
   EXPECT_EQ(cfg.max_trajectory_doublings(), std::size_t{5});
   EXPECT_EQ(cfg.max_step_halvings(), std::size_t{5});
-  EXPECT_DOUBLE_EQ(cfg.max_hamiltonian_error(), 0.5);
+  EXPECT_DOUBLE_EQ(cfg.max_hamiltonian_error(), 2.0);
   EXPECT_EQ(cfg.min_micro_steps(), std::size_t{1});
   EXPECT_DOUBLE_EQ(cfg.rhat_converge_tol(), 1.01);
 }
