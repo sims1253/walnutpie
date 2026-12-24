@@ -1,8 +1,6 @@
 #pragma once
 
 #include <cmath>
-#include <cstdlib>
-#include <iostream>
 #include <functional>
 #include <limits>
 #include <optional>
@@ -340,15 +338,6 @@ static bool macro_step(
     const bool fell = energy_gain_exceeds(logp_next - logp, max_gain);
     if (num_steps == min_micro_steps) {
       double min_accept = fell ? 1.0 : std::exp(-std::fabs(logp - logp_next));
-      if (const char* dbg = std::getenv("WALNUTPIE_DEBUG_ALPHA")) {
-        static std::size_t alpha_n = 0;
-        ++alpha_n;
-        if (alpha_n <= static_cast<std::size_t>(atoi(dbg))) {
-          std::cout << "[alpha " << alpha_n << "] " << min_accept
-                    << " dlogp=" << (logp - logp_next)
-                    << " macro_step=" << std::fabs(step) << std::endl;
-        }
-      }
       // Treat invalid energy changes as rejection for step-size adaptation.
       adapt_handler(std::isfinite(min_accept) ? min_accept : 0.0);
     }
@@ -570,11 +559,6 @@ inline Eigen::VectorXd transition_w(
   double logp_joint = logp_pos + logp_momentum(rho, inv_mass);
   auto span_accum = SpanW::from_initial_point(
       std::move(theta), std::move(rho), std::move(grad), logp_pos, logp_joint);
-  if (const char* dbg = std::getenv("WALNUTPIE_DEBUG_SPAN")) {
-    std::cout << "[tw enter] theta0=" << span_accum.theta_select_[0]
-              << " step=" << step << " max_depth=" << max_depth
-              << " invm0=" << inv_mass[0] << std::endl;
-  }
   depth = 0;
   while (depth < max_depth) {
     // helper to turn runtime direction into compile-time template enum
@@ -583,17 +567,6 @@ inline Eigen::VectorXd transition_w(
       auto maybe_next_span = build_span<D>(
           rand, logp_grad, inv_mass, step, depth, max_step_halvings,
           min_micro_steps, max_error, span_accum, step_size_adapter, max_gain);
-      if (const char* dbg = std::getenv("WALNUTPIE_DEBUG_SPAN")) {
-        static std::size_t span_calls = 0;
-        ++span_calls;
-        if (span_calls % atoi(dbg) == 0) {
-          std::cout << "[span call " << span_calls << "] depth=" << depth
-                    << " valid=" << maybe_next_span.has_value()
-                    << " theta0=" << span_accum.theta_select_[0]
-                    << " step=" << step
-                    << " invm0=" << inv_mass[0] << std::endl;
-        }
-      }
       if (!maybe_next_span) {
         return true;
       }
