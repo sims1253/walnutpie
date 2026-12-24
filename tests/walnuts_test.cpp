@@ -2,6 +2,7 @@
 #include <walnutpie/adam.hpp>
 #include <walnutpie/adaptive_walnuts.hpp>
 #include <walnutpie/config.hpp>
+#include <walnutpie/online_moments.hpp>
 #include <walnutpie/walnuts.hpp>
 
 #include <cmath>
@@ -201,5 +202,16 @@ TEST(TransitionDepth, ReportsIncludedDoublings) {
     g.setZero();
   };
   EXPECT_EQ(transition_depth(nonfinite, 4), 0u);
+}
+
+TEST(OnlineMoments, UndiscountedVarianceMatchesTheBatchFormula) {
+  // The prior counts as one observation at 0 with variance 0.
+  walnutpie::detail::OnlineMoments moments(1.0, Eigen::VectorXd::Zero(1),
+                                           Eigen::VectorXd::Zero(1));
+  for (double y : {1.0, 5.0}) {
+    moments.discount_observe(1.0, Eigen::VectorXd::Constant(1, y));
+  }
+  EXPECT_NEAR(moments.mean()[0], 2.0, 1e-12);
+  EXPECT_NEAR(moments.variance()[0], 14.0 / 3.0, 1e-12);
 }
 }  // namespace
